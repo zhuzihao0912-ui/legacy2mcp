@@ -14,22 +14,16 @@ Safety defaults match the other adapters: endpoints marked `write: true`
 
 from __future__ import annotations
 
-import base64
 import logging
 import math
 import re
-import unicodedata
-from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote
 
 from legacy2mcp.adapters.base import AdapterError, BaseAdapter, ToolDefinition
 from legacy2mcp.config import ApiKeyAuthConfig, BasicAuthConfig, BearerAuthConfig, RestAdapterSettings, RestEndpointSettings
-from legacy2mcp.security.audit import REDACTED
 
 logger = logging.getLogger("legacy2mcp.rest")
-
-_ERROR_BODY_MAX_CHARS = 200
 
 _PARAM_TYPE_TO_JSONSCHEMA = {
     "string": {"type": "string"},
@@ -65,60 +59,6 @@ def _finite_float(value: str) -> float | None:
     except ValueError:
         return None
     return number if math.isfinite(number) else None
-
-
-def _redact_secrets(text: str, secrets: Sequence[str]) -> str:
-    for secret in secrets:
-        text = text.replace(secret, REDACTED)
-    return text
-
-
-def _error_body_excerpt(
-    response: Any,
-    secrets: Sequence[str],
-    max_chars: int = _ERROR_BODY_MAX_CHARS,
-) -> str:
-    """Short, single-line excerpt of an HTTP error body with control characters
-    stripped and configured secrets redacted before truncation."""
-    if response is None or not getattr(response, "content", None):
-        return ""
-    try:
-        text = response.text
-    except Exception:
-        return ""
-    if not isinstance(text, str) or not text:
-        return ""
-
-    # Redact before truncating so a secret straddling the cutoff cannot leak partially.
-    text = _redact_secrets(text, secrets)
-
-    out: list[str] = []
-    pending_space = False
-    truncated = False
-    for ch in text:
-        if ch in (" ", "\t", "\n", "\r") or unicodedata.category(ch) == "Zs":
-            if out:
-                pending_space = True
-            continue
-        if unicodedata.category(ch)[0] == "C":
-            continue
-        if pending_space:
-            if len(out) >= max_chars:
-                truncated = True
-                break
-            out.append(" ")
-            pending_space = False
-        if len(out) >= max_chars:
-            truncated = True
-            break
-        out.append(ch)
-
-    excerpt = "".join(out)
-    if truncated:
-        if max_chars > 3:
-            return f"{excerpt[: max_chars - 3].rstrip()}..."
-        return excerpt[:max_chars]
-    return excerpt
 
 
 class RestAdapter(BaseAdapter):
@@ -210,34 +150,6 @@ class RestAdapter(BaseAdapter):
             headers["Accept"] = self.settings.accept
         return headers
 
-    def _configured_secrets(self, auth: Any, headers: dict[str, str]) -> list[str]:
-        candidates: set[str] = set()
-        if isinstance(self.settings.auth, BasicAuthConfig) and auth is not None:
-            password = getattr(auth, "password", "")
-            if password:
-                candidates.add(password)
-                raw = f"{self.settings.auth.username}:{password}"
-                candidates.add(base64.b64encode(raw.encode("utf-8")).decode("ascii"))
-                try:
-                    candidates.add(base64.b64encode(raw.encode("latin1")).decode("ascii"))
-                except UnicodeEncodeError:
-                    pass
-        elif isinstance(self.settings.auth, BearerAuthConfig):
-            token = headers.get("Authorization", "").removeprefix("Bearer ")
-            if token:
-                candidates.add(token)
-        elif isinstance(self.settings.auth, ApiKeyAuthConfig):
-            key = headers.get(self.settings.auth.header_name, "")
-            if key:
-                candidates.add(key)
-
-        for value in list(candidates):
-            encoded = quote(value, safe="")
-            if encoded != value:
-                candidates.add(encoded)
-        # Longest first so encoded forms or longer secrets match before substrings.
-        return sorted(candidates, key=len, reverse=True)
-
     async def invoke(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         if tool_name not in self._tool_index:
             raise AdapterError(f"Unknown tool '{tool_name}' for adapter '{self.adapter_id}'.")
@@ -263,16 +175,14 @@ class RestAdapter(BaseAdapter):
         import requests
 
         api_key_auth = isinstance(self.settings.auth, ApiKeyAuthConfig)
-        auth = self._auth()
-        headers = self._headers()
         try:
             response = requests.request(
                 endpoint.method,
                 url,
                 params=by_location["query"] or None,
                 json=by_location["body"] or None,
-                auth=auth,
-                headers=headers,
+                auth=self._auth(),
+                headers=self._headers(),
                 timeout=self.settings.timeout_seconds,
                 # requests strips Authorization on cross-host redirects, but
                 # does not know that a custom header contains a credential.
@@ -282,19 +192,24 @@ class RestAdapter(BaseAdapter):
                 raise AdapterError(f"HTTP {response.status_code} calling '{tool_name}': redirects are disabled for API key auth.")
             response.raise_for_status()
         except requests.exceptions.RequestException as exc:
-            secrets = self._configured_secrets(auth, headers)
-            excerpt = _error_body_excerpt(exc.response, secrets)
             if api_key_auth:
                 # Invalid-header errors and backend reason phrases can
                 # contain credential values; don't expose raw exception text.
                 detail = f"HTTP {exc.response.status_code}" if exc.response is not None else type(exc).__name__
-                audit_msg = f"HTTP error calling '{tool_name}': {detail}"
-                msg = f"{audit_msg}: {excerpt}" if excerpt else audit_msg
-                raise AdapterError(msg, audit_message=audit_msg) from None
-            exc_text = _redact_secrets(str(exc), secrets)
-            audit_msg = f"HTTP error calling '{tool_name}' ({endpoint.method} {url}): {exc_text}"
-            msg = f"{audit_msg}: {excerpt}" if excerpt else audit_msg
-            raise AdapterError(msg, audit_message=audit_msg) from exc
+                raise AdapterError(f"HTTP error calling '{tool_name}': {detail}") from None
+            # Many APIs explain the failure in the response body (e.g.
+            # Dataverse's "Skip Clause is not supported in CRM"); the
+            # status line alone doesn't tell the caller what to change.
+            # Include a short excerpt, mirroring the SOAP adapter's
+            # OAuth token error. (API-key auth above stays status-only:
+            # a backend could echo the credential back in its body.)
+            excerpt = ""
+            if exc.response is not None and exc.response.text:
+                excerpt = exc.response.text[:200].strip()
+            message = f"HTTP error calling '{tool_name}' ({endpoint.method} {url}): {exc}"
+            if excerpt:
+                message += f" Response body: {excerpt}"
+            raise AdapterError(message) from exc
 
         if not response.content:
             return None
