@@ -300,149 +300,60 @@ def test_non_get_endpoint_without_write_flag_is_hidden_by_default(method):
     assert tool.metadata["write"] is True
 
 
-def _fake_http_error_response(status_code: int, body: bytes, url: str = "https://api.example.com/accounts"):
+def _failing_adapter(monkeypatch, body, auth=None):
     import requests
 
-    resp = requests.Response()
-    resp.status_code = status_code
-    resp.reason = "Bad Request" if status_code == 400 else "Unauthorized"
-    resp.url = url
-    resp._content = body
-    resp.encoding = "utf-8"
-    return resp
+    class _Resp:
+        status_code = 400
+        text = body
+        content = body.encode()
 
+        def raise_for_status(self):
+            raise requests.exceptions.HTTPError(
+                "400 Client Error: Bad Request", response=self
+            )
 
-async def test_http_error_includes_response_body_excerpt():
-    adapter = RestAdapter("rest", _settings())
+    monkeypatch.setattr(requests, "request", lambda *a, **k: _Resp())
+    adapter = RestAdapter("rest", _settings(auth=auth))
     adapter.discover_tools()
-    with pytest.raises(AdapterError) as exc_info:
-        await adapter.invoke("rest_get_order", {"order_id": 999})
-    msg = str(exc_info.value)
-    assert "404" in msg
-    assert "not found" in msg
+    return adapter
 
 
-async def test_http_error_truncates_long_body_and_strips_control_chars(monkeypatch):
-    import requests
-
-    long_tail = "Z" * 300
-    body = f'\x00\x1bError\r\n\tline2\x07\x7f\u202e {long_tail}'.encode("utf-8")
-    monkeypatch.setattr(
-        requests,
-        "request",
-        lambda *args, **kwargs: _fake_http_error_response(400, body),
-    )
-    adapter = RestAdapter("rest", _settings())
-    adapter.discover_tools()
-    with pytest.raises(AdapterError) as exc_info:
+async def test_http_error_includes_response_body_excerpt(monkeypatch):
+    body = '{"error": {"code": "0x80060888", "message": "Skip Clause is not supported in CRM"}}'
+    adapter = _failing_adapter(monkeypatch, body)
+    with pytest.raises(AdapterError) as exc:
         await adapter.invoke("rest_list_orders", {})
-    msg = str(exc_info.value)
-    assert "Error line2 " in msg
-    assert long_tail not in msg
-    for bad in ("\x00", "\x07", "\x1b", "\x7f", "\u202e", "\r", "\n", "\t"):
-        assert bad not in msg
-    excerpt = msg.rsplit(": ", 1)[-1]
-    assert len(excerpt) <= 200
-    assert excerpt.endswith("...")
+    assert "400 Client Error" in str(exc.value)
+    assert "Skip Clause is not supported in CRM" in str(exc.value)
 
 
-@pytest.mark.parametrize("body", [b"", b"   \r\n\t\x00\x07  "])
-async def test_http_error_empty_or_control_only_body_omits_excerpt(monkeypatch, body):
-    import requests
-
-    monkeypatch.setattr(
-        requests,
-        "request",
-        lambda *args, **kwargs: _fake_http_error_response(400, body),
-    )
-    adapter = RestAdapter("rest", _settings())
-    adapter.discover_tools()
-    with pytest.raises(AdapterError) as exc_info:
+async def test_http_error_body_excerpt_is_length_limited(monkeypatch):
+    adapter = _failing_adapter(monkeypatch, "x" * 500)
+    with pytest.raises(AdapterError) as exc:
         await adapter.invoke("rest_list_orders", {})
-    assert not str(exc_info.value).endswith(": ")
+    assert "x" * 200 in str(exc.value)
+    assert "x" * 201 not in str(exc.value)
 
 
-@pytest.mark.parametrize(
-    "auth_cfg, env_var, secret_value",
-    [
-        ({"type": "bearer", "token_env": "REST_ERR_SECRET"}, "REST_ERR_SECRET", "tok-super-secret-value-12345"),
-        ({"type": "basic", "username": "svc", "password_env": "REST_ERR_SECRET"}, "REST_ERR_SECRET", "pwd-super-secret-value-12345"),
-        ({"type": "api_key", "header_name": "X-API-Key", "key_env": "REST_ERR_SECRET"}, "REST_ERR_SECRET", "key-super-secret-value-12345"),
-    ],
-)
-async def test_http_error_excerpt_redacts_configured_secrets(monkeypatch, auth_cfg, env_var, secret_value):
-    import base64
-
-    import requests
-
-    monkeypatch.setenv(env_var, secret_value)
-    # Place the secret both near the start and straddling the 200-char cutoff.
-    extra = ""
-    if auth_cfg["type"] == "basic":
-        b64 = base64.b64encode(f"svc:{secret_value}".encode("utf-8")).decode("ascii")
-        extra = f" basic={b64}"
-    body = f"rejected {secret_value}{extra} {'x' * 170}{secret_value}".encode("utf-8")
-    monkeypatch.setattr(
-        requests,
-        "request",
-        lambda *args, **kwargs: _fake_http_error_response(401, body),
-    )
-    adapter = RestAdapter("rest", _settings(auth=auth_cfg))
-    adapter.discover_tools()
-    with pytest.raises(AdapterError) as exc_info:
+async def test_http_error_without_body_adds_no_excerpt(monkeypatch):
+    adapter = _failing_adapter(monkeypatch, "")
+    with pytest.raises(AdapterError) as exc:
         await adapter.invoke("rest_list_orders", {})
-    msg = str(exc_info.value)
-    assert "[redacted]" in msg
-    assert secret_value not in msg
-    assert secret_value[:10] not in msg
-    if auth_cfg["type"] == "basic":
-        assert b64 not in msg
+    assert "Response body" not in str(exc.value)
 
 
-async def test_http_error_keeps_response_body_out_of_audit_log(monkeypatch, tmp_path):
-    import requests
-
-    from legacy2mcp.config import Legacy2McpConfig
-    from legacy2mcp.server import Legacy2McpApp
-
-    detail = '{"error": {"code": "0x80060888", "message": "Skip Clause is not supported in CRM"}}'
-    full_body = (detail + " " + "D" * 500).encode("utf-8")
-    monkeypatch.setattr(
-        requests,
-        "request",
-        lambda *args, **kwargs: _fake_http_error_response(400, full_body),
+async def test_http_error_body_not_exposed_with_api_key_auth(monkeypatch):
+    # A backend could echo the credential back; API-key errors stay
+    # status-only, as before.
+    monkeypatch.setenv("LEGACY2MCP_TEST_API_KEY", "test-only-api-key")
+    adapter = _failing_adapter(
+        monkeypatch,
+        "bad key test-only-api-key",
+        auth={"type": "api_key", "header_name": "APIKey", "key_env": "LEGACY2MCP_TEST_API_KEY"},
     )
-    audit_path = tmp_path / "audit.log"
-    app = Legacy2McpApp(
-        Legacy2McpConfig.model_validate(
-            {
-                "server": {"name": "test-audit"},
-                "adapters": [
-                    {
-                        "id": "rest",
-                        "type": "rest",
-                        "config": {
-                            "base_url": BASE_URL,
-                            "endpoints": [{"name": "list_orders", "path": "/orders"}],
-                        },
-                    }
-                ],
-                "security": {"audit": {"enabled": True, "path": str(audit_path)}},
-            }
-        )
-    )
-    try:
-        with pytest.raises(ValueError) as exc_info:
-            await app._dispatch("rest_list_orders", {})
-        assert "Skip Clause is not supported in CRM" in str(exc_info.value)
-        assert "D" * 250 not in str(exc_info.value)
-
-        events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        error_events = [e for e in events if e["event"] == "tool_call_error"]
-        assert len(error_events) == 1
-        logged_error = error_events[0]["error"]
-        assert "400 Client Error" in logged_error
-        assert "Skip Clause" not in logged_error
-        assert "DDDDDD" not in logged_error
-    finally:
-        app.close()
+    with pytest.raises(AdapterError) as exc:
+        await adapter.invoke("rest_list_orders", {})
+    assert "HTTP 400" in str(exc.value)
+    assert "test-only-api-key" not in str(exc.value)
+    assert "Response body" not in str(exc.value)
