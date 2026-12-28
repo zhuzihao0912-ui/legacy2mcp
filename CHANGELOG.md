@@ -7,45 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-### Added
-- **Cursor plugin rule and one-click install.** The agent plugin now has a
-  Cursor manifest (`.cursor-plugin/plugin.json`) with a safety rule (writes
-  off, secrets in environment variables, inspect before trusting), and the
-  repository root has a Cursor marketplace file. `init` and `generate` print
-  a `cursor://` install link for the generated server next to the JSON
-  snippets.
-- **[docs/llama.md](docs/llama.md):** using legacy2mcp with a local Llama,
-  OGX (formerly Llama Stack) and Meta's hosted API.
-- **Python 3.13 is tested and declared as supported** (#430): CI runs the full
-  suite on 3.13 alongside 3.10-3.12, and the package classifiers list it.
-- **legacy2mcp is now an agent plugin.** `plugins/legacy2mcp/` follows the
-  open Agent Plugins format (Codex, Cursor, Grok Build) and also carries a
-  Claude Code manifest; the repository root has a Claude Code marketplace
-  (`claude plugin marketplace add OWASP/legacy2mcp`), a Codex marketplace and
-  a Gemini CLI / Antigravity extension manifest. Next to the existing
-  walkthrough skill there are three short ones: `legacy2mcp-connect` (point at
-  a WSDL, REST API, website or database), `legacy2mcp-analyze` (analyze a
-  codebase and generate a config from approved flows) and `legacy2mcp-wire`
-  (add the server to Claude Code, Claude Desktop, Cursor, VS Code, Codex or
-  Gemini). The skills keep writes hidden and secrets in environment
-  variables. The skill moved from `skill/legacy2mcp/` to
-  `plugins/legacy2mcp/skills/legacy2mcp/`; a test keeps every manifest's
-  version equal to `pyproject.toml`'s.
-- **MongoDB `init` sampling** (#97): `legacy2mcp init --mongo-dsn-env VAR`
-  samples up to 100 documents per collection and writes a read-only
-  `type: mongodb` config of field names and inferred types. Sampled values are
-  never written. Fields seen with mixed types are marked `needs_review: true`,
-  and secret-looking or nested fields are left out for review.
-
 ### Fixed
-- **REST tool errors include a short, redacted excerpt of the response body**
-  (capped at 200 characters, stripped of control characters, with configured auth
-  secrets redacted before truncation), while keeping response bodies out of the
-  audit log.
-
-## [0.13.0] - 2026-12-28
-
-### Fixed
+- **REST tool errors now include the server's explanation.** A failed REST
+  call previously surfaced only the status line; the `AdapterError` now
+  appends a 200-character excerpt of the response body, where APIs such as
+  Dataverse explain what to change (#418). API-key-auth errors stay
+  status-only so a backend echoing the credential can't leak it.
 - **`analyze` reports a route that runs another program in every language.**
   Python, JavaScript/TypeScript, Java, Kotlin, Go and VB.NET didn't see
   `subprocess`, `os.system`, `child_process`, `Runtime.exec`/`ProcessBuilder`,
